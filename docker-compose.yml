@@ -1,0 +1,213 @@
+version: "3.9"
+
+services:
+  mongo-keyfile-init:
+    image: mongo:7
+    container_name: mongo-keyfile-init
+    restart: "no"
+    volumes:
+      - mongo_keyfile:/keyfile
+    entrypoint: >
+      bash -lc "
+        if [ ! -f /keyfile/mongo-keyfile ]; then
+          echo 'Generando keyfile...';
+          openssl rand -base64 756 > /keyfile/mongo-keyfile;
+          chmod 400 /keyfile/mongo-keyfile;
+          chown 999:999 /keyfile/mongo-keyfile;
+        else
+          echo 'Keyfile ya existe.';
+        fi
+      "
+
+  mongo:
+    image: mongo:7
+    container_name: mongo
+    restart: unless-stopped
+    depends_on:
+      mongo-keyfile-init:
+        condition: service_completed_successfully
+    command: ["mongod","--replSet","rs0","--bind_ip_all","--keyFile","/etc/mongo-keyfile/mongo-keyfile"]
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: rootpass
+    volumes:
+      - mongo_data:/data/db
+      - mongo_keyfile:/etc/mongo-keyfile:ro
+    healthcheck:
+      test: ["CMD-SHELL","mongosh --quiet -u root -p rootpass --authenticationDatabase admin --eval 'db.adminCommand({ping:1}).ok' | grep 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  mongo-rs-init:
+    image: mongo:7
+    container_name: mongo-rs-init
+    depends_on:
+      mongo:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: >
+      bash -lc "
+        mongosh -u root -p rootpass --authenticationDatabase admin --host mongo:27017 --eval '
+          try { rs.status() } catch(e) { rs.initiate({_id:\"rs0\", members:[{_id:0, host:\"mongo:27017\"}]}) }
+        ';
+      "
+
+  mongo-express:
+    image: mongo-express:1.0.2
+    container_name: mongo-express
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+    ports:
+      - "8081:8081"
+    environment:
+      ME_CONFIG_MONGODB_ADMINUSERNAME: root
+      ME_CONFIG_MONGODB_ADMINPASSWORD: rootpass
+      ME_CONFIG_MONGODB_SERVER: mongo
+
+  audit-db:
+    image: postgres:16
+    container_name: audit-db
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: audit
+      POSTGRES_USER: audit
+      POSTGRES_PASSWORD: auditpass
+    volumes:
+      - audit_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U audit -d audit"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  dw-db:
+    image: postgres:16
+    container_name: dw-db
+    restart: unless-stopped
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: dw
+      POSTGRES_USER: dw
+      POSTGRES_PASSWORD: dwpass
+    volumes:
+      - dw_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U dw -d dw"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  mongo-audit:
+    image: python:3.11-slim
+    container_name: mongo-audit
+    restart: unless-stopped
+    depends_on:
+      mongo-rs-init:
+        condition: service_completed_successfully
+      audit-db:
+        condition: service_healthy
+    environment:
+      MONGO_URI: "mongodb://root:rootpass@mongo:27017/?authSource=admin&replicaSet=rs0"
+      MONGO_DB: "principal"
+      MONGO_COLLECTION: ""
+      PG_DSN: "postgresql://audit:auditpass@audit-db:5432/audit"
+    volumes:
+      - ./mongo_audit.py:/app/mongo_audit.py:ro
+    working_dir: /app
+    command: >
+      bash -lc "
+        pip install --no-cache-dir pymongo psycopg2-binary requests &&
+        python mongo_audit.py
+      "
+
+  etl-runner:
+    image: python:3.11-slim
+    container_name: etl-runner
+    working_dir: /app
+    volumes:
+      - ./etl:/app/etl:ro
+      - ./output:/app/output
+      - ./cache:/app/cache
+    environment:
+      MONGO_URI: "mongodb://root:rootpass@mongo:27017/?authSource=admin&replicaSet=rs0"
+      MONGO_DB: "principal"
+      #EDAD_URLS: "https://www.ine.es/jaxiT3/files/t/csv_bdsc/2863.csv,https://www.ine.es/jaxiT3/files/t/csv_bdsc/2866.csv,https://www.ine.es/jaxiT3/files/t/csv_bdsc/2904.csv"
+      POBLACION_CSV_URLS: "https://www.ine.es/jaxiT3/files/t/csv_bdsc/2852.csv,https://www.ine.es/jaxiT3/files/t/csv_bdsc/2865.csv,https://www.ine.es/jaxiT3/files/t/csv_bdsc/2903.csv"
+      POBLACION_COLLECTION: "raw_poblacion_municipal"
+      POBLACION_DATASET: "poblacion_municipal_ine"
+      SUPERPOBLACION_MODE: "vut_per_1000"
+      VUT_PER_1000_THRESHOLD: "50"
+
+      # EVHA (OFERTADAS / ADJUDICADAS)
+      EVHA_OFERTADAS_URL: "https://dadesobertes.gva.es/dataset/588b9fca-d5ae-4c20-898f-c6be5b4d5e80/resource/17f51cb0-8d4a-465f-a751-6c80eca11a6f/download/viv_evha_ofertadas.csv"
+      EVHA_ADJUDICADAS_URL: "https://dadesobertes.gva.es/dataset/588b9fca-d5ae-4c20-898f-c6be5b4d5e80/resource/78d518d1-1e40-4d41-90fd-f0db4f145ff8/download/viv_evha_adjudicadas.csv"
+
+      # Viviendas turísticas (si no lo tienes, vacío)
+      #VUT_URL: ""
+
+      # Riesgo despoblación
+      RIESGO_DESPOB_CSV_URL: "https://terramapas.icv.gva.es/17_RiesgoDespoblamiento?outputformat=csv&request=GetFeature&service=WFS&typename=Despoblamiento.2023%2CDespoblamiento.2024%2CDespoblamiento.2025&version=2.0.0"
+      RIESGO_DESPOB_COLLECTION: "raw_riesgo_despoblacion"
+
+      # IDEV / Terramapas (geometría)
+      WFS_URL: "https://terramapas.icv.gva.es/0105_Delimitaciones"
+      WFS_TYPENAME: "ICV.Municipios"
+      WFS_LIMIT: "5000"
+      WFS_START: "0"
+      DATASET: "municipios_cv"
+      COLLECTION: "raw_wfs"
+
+      # Dades Obertes (CKAN)
+      CKAN_BASE: "https://dadesobertes.gva.es"
+      CKAN_QUERY: "municipi OR municipio OR renta OR població OR población OR vivienda OR habitatge OR despoblación OR despoblacio"
+      CKAN_ROWS: "50"
+      CKAN_MAX_PAGES: "5"
+
+      # RENDA (INE) - Comunitat Valenciana (3 provincias)
+      RENDA_URLS: "https://www.ine.es/jaxiT3/files/t/csv_bdsc/30833.csv,https://www.ine.es/jaxiT3/files/t/csv_bdsc/30962.csv,https://www.ine.es/jaxiT3/files/t/csv_bdsc/31250.csv"
+      RENDA_COLLECTION: "raw_renda_municipal"
+      RENDA_DATASET: "renda_municipal_ine"
+      # qué indicador pillar (lo intentamos por “contains”, flexible)
+      RENDA_INDICATOR_CONTAINS: "Renta neta media por persona"
+
+      # EDADES (INE)
+      EDAD_URLS: "https://www.ine.es/jaxiT3/files/t/csv_bdsc/33575.csv"
+      EDAD_COLLECTION: "raw_poblacion_edades"
+      EDAD_DATASET: "poblacion_edades_ine"
+
+      # Mapa Sanitari (CKAN)
+      MAPA_SANITARI_QUERY: "mapa sanitari OR mapa sanitario OR zonas básicas de salud OR zones bàsiques de salut"
+
+      # PEGV (descubridor)
+      PEGV_URLS: "https://pegv.gva.es"
+      PEGV_MAX_PAGES: "30"
+
+      # BDB (descubridor)
+      BDB_URLS: "https://bdb.gva.es"
+      BDB_MAX_PAGES: "30"
+
+      
+
+    command: >
+      bash -lc "pip install --no-cache-dir -r etl/requirements.txt &&
+                python -m etl.ingest_all &&
+                python -m etl.build_powerbi_fact_municipio"
+    depends_on:
+      mongo-rs-init:
+        condition: service_completed_successfully
+      mongo:
+        condition: service_healthy
+
+volumes:
+  mongo_data:
+  mongo_keyfile:
+  audit_pg_data:
+  dw_pg_data:
